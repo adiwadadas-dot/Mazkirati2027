@@ -1,0 +1,10 @@
+{
+  "name": "mazkirati2027-pwa",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "موقع «مذكرتي 2027» القابل للتثبيت (PWA) — بدون أدوات بناء.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

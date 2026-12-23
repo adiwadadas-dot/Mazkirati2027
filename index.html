@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>مذكرتي 2027 – التخلية قبل التحلية</title>
+  <meta name="description" content="مذكرة المتابعة اليومية والشهرية 2027: تنظيم الوقت، المال، الأهداف، الطوارئ، المحل والديون — تعمل دون اتصال وقابلة للتثبيت على الهاتف.">
+  <meta name="theme-color" content="#0B3D2E">
+  <meta name="color-scheme" content="light dark">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="مذكرتي 2027">
+  <meta name="application-name" content="مذكرتي 2027">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="appbar" id="appbar"></header>
+    <main id="view" tabindex="-1"></main>
+    <nav class="bottom-nav" id="bottomnav" aria-label="التنقل الرئيسي"></nav>
+    <button class="fab" id="fab" type="button" hidden aria-label="إضافة"></button>
+  </div>
+  <div id="toast-root" role="status" aria-live="polite"></div>
+  <noscript>
+    <p style="padding:16px;font-family:sans-serif">يحتاج التطبيق إلى تفعيل JavaScript في المتصفح.</p>
+  </noscript>
+  <script>
+    // فتح الملف بالنقر المزدوج (file://) لا يعمل: وحدات JS وعامل الخدمة يحتاجان http(s).
+    (function () {
+      if (location.protocol !== 'file:') return;
+      document.documentElement.classList.add('no-app');
+      window.addEventListener('DOMContentLoaded', function () {
+        var box = document.createElement('div');
+        box.className = 'file-warning';
+        box.innerHTML =
+          '<h1>شغّل الموقع عبر خادم محلي أولًا</h1>' +
+          '<p>فتح <b>index.html</b> بالنقر المزدوج لا يعمل لأن التطبيق يستخدم وحدات JavaScript وعامل خدمة (Service Worker) يمنعهما المتصفح في وضع <code>file://</code>.</p>' +
+          '<p><b>الطريقة الأسهل</b> (Node مثبت): افتح الطرفية في مجلد <code>pwa</code> ثم:</p>' +
+          '<pre>node tools/serve.mjs . 8080</pre>' +
+          '<p>وافتح في المتصفح: <a href="http://localhost:8080">http://localhost:8080</a></p>' +
+          '<p>أو إن كان Python مثبتًا:</p>' +
+          '<pre>python -m http.server 8080</pre>' +
+          '<p>لتثبيت التطبيق على الهاتف انشر المجلد على استضافة HTTPS مثل GitHub Pages أو Netlify.</p>' +
+          '<a class="btn small" href="./download/Mazkirati2027-v1.0.0-debug.apk" download>أو حمّل تطبيق أندرويد (APK)</a>';
+        document.body.prepend(box);
+      });
+    })();
+  </script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
