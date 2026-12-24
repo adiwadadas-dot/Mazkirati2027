@@ -1,7 +1,7 @@
 // store.js — الحالة + التخزين المحلي (localStorage) + كل عمليات التعديل مع سجل التدقيق.
 // لا يتصل بأي خادم؛ البيانات لا تغادر الجهاز.
 import {
-  Dates, Money, clamp, nextId, parseMoneyFlexible, parseIntIn, isoDate, parseISODate, pad2,
+  Dates, Money, clamp, nextId, parseMoneyFlexible, parseIntIn, isoDate, parseISODate, pad2, parseHM,
   GOAL_FIELDS, TASK_STATUSES, GOAL_STATUSES, PRIORITIES, TASK_PERIODS, PERIOD_TIMES, PERIODS,
   SCOPES, EMERGENCY_TYPES, URGENCIES, EMERGENCY_STATUSES, DEBT_DIRECTIONS, DEBT_TYPES,
   PRODUCT_CATEGORIES, OPERATION_TYPES, NOTE_CATEGORIES, NOTE_LINK_TYPES, SAFETY_VALVE_OPTIONS,
@@ -22,11 +22,17 @@ const STATE_ARRAYS = [
 const DEFAULT_SETTINGS = {
   themeMode: 'system', year: 2027, safetyValve: 'مساء الخميس', budgetEnabled: false,
   budgetAmountCents: 0, budgetAlertPercent: 80, reviewTimeMin: 21 * 60 + 30, debtAlertDays: 3,
-  numeralStyle: 'latin', hijriEnabled: true, notificationsEnabled: false, notifyTimeMin: 20 * 60
+  numeralStyle: 'latin', hijriEnabled: true, notificationsEnabled: false, notifyTimeMin: 20 * 60,
+  notifyTaskItems: true, notifyScheduleItems: true, notifyLowStock: true, autoBackupEnabled: true
 };
 
 function isObj(v) { return v != null && typeof v === 'object' && !Array.isArray(v); }
 function intOr(v, fallback) { return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : fallback; }
+function timeOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 && v <= 1439 ? v : null;
+  return parseHM(v);
+}
 function err(message) { return { ok: false, error: message }; }
 function ok(extra) { return { ok: true, ...(extra || {}) }; }
 
@@ -50,7 +56,11 @@ export function normalizeState(raw) {
     numeralStyle: s.numeralStyle === 'arabic' ? 'arabic' : 'latin',
     hijriEnabled: s.hijriEnabled !== false,
     notificationsEnabled: !!s.notificationsEnabled,
-    notifyTimeMin: clamp(intOr(s.notifyTimeMin, 20 * 60), 0, 1439)
+    notifyTimeMin: clamp(intOr(s.notifyTimeMin, 20 * 60), 0, 1439),
+    notifyTaskItems: s.notifyTaskItems !== false,
+    notifyScheduleItems: s.notifyScheduleItems !== false,
+    notifyLowStock: s.notifyLowStock !== false,
+    autoBackupEnabled: s.autoBackupEnabled !== false
   };
   void base;
   return out;
@@ -75,7 +85,13 @@ export function createStore(options = {}) {
     } catch (e) {
       console.warn('تعذر قراءة البيانات المحفوظة، سيتم البدء بالخطة الأصلية.', e);
     }
-    return createInitialState(now(), Dates.todayEpoch());
+    return freshState();
+  }
+
+  function freshState() {
+    const fresh = createInitialState(now(), Dates.todayEpoch());
+    fresh.settings = { ...DEFAULT_SETTINGS, ...(fresh.settings || {}) };
+    return fresh;
   }
 
   function save() {
@@ -123,17 +139,23 @@ export function createStore(options = {}) {
     const description = String(input.description ?? '').trim();
     const notes = String(input.notes ?? '').trim();
     const isFixed = !!input.isFixed;
+    const dueTime = timeOrNull(input.dueTime);
+    const reminderEnabled = !!input.reminderEnabled;
+    const reminderMinutes = clamp(intOr(Number(input.reminderMinutes), 15), 0, 240);
     const t = now();
     if (input.id) {
       const old = find('tasks', input.id);
       if (!old) return err('المهمة غير موجودة');
-      const updated = { ...old, title, description, notes, dueDate, startDate, period, priority, status, isFixed };
+      const updated = { ...old, title, description, notes, dueDate, startDate, period, priority, status, isFixed, dueTime, reminderEnabled, reminderMinutes };
       if (status === 'مكتمل') { updated.progress = 100; updated.completedAt = old.status === 'مكتمل' ? (old.completedAt ?? t) : t; }
       else { updated.progress = 0; updated.completedAt = null; }
       const changes = [];
       if (old.title !== title) changes.push(`العنوان: «${old.title}» ← «${title}»`);
       if (old.dueDate !== dueDate) changes.push(`الاستحقاق: ${Dates.formatShort(old.dueDate)} ← ${Dates.formatShort(dueDate)}`);
       if (old.startDate !== startDate) changes.push(`البداية: ${Dates.formatShort(old.startDate)} ← ${Dates.formatShort(startDate)}`);
+      if ((old.dueTime ?? null) !== dueTime) changes.push(`الوقت: ${old.dueTime != null ? Dates.formatTime(old.dueTime) : 'بدون'} ← ${dueTime != null ? Dates.formatTime(dueTime) : 'بدون'}`);
+      if (!!old.reminderEnabled !== reminderEnabled) changes.push(reminderEnabled ? `تفعيل التذكير قبل ${reminderMinutes} دقيقة` : 'إيقاف تذكير المهمة');
+      if (old.reminderEnabled && old.reminderMinutes !== reminderMinutes) changes.push(`مهلة التذكير: ${old.reminderMinutes} ← ${reminderMinutes} دقيقة`);
       if (old.priority !== priority) changes.push(`الأولوية: ${['', 'عالية', 'متوسطة', 'منخفضة'][old.priority]} ← ${['', 'عالية', 'متوسطة', 'منخفضة'][priority]}`);
       if (old.period !== period) changes.push(`الفترة: ${old.period} ← ${period}`);
       if (old.status !== status) changes.push(`الحالة: ${old.status} ← ${status}`);
@@ -148,12 +170,13 @@ export function createStore(options = {}) {
     const maxOrder = state.tasks.reduce((m, x) => Math.max(m, x.sortOrder ?? 0), 0);
     const task = {
       id: nextId(state.tasks), title, description, goalId: null, year: 2027, quarter: 0, week: null, weekLabel: '',
-      startDate, dueDate, period, priority, status, isFixed, progress: status === 'مكتمل' ? 100 : 0, notes,
+      startDate, dueDate, dueTime, period, priority, status, isFixed, progress: status === 'مكتمل' ? 100 : 0, notes,
       originalStart: startDate, originalDue: dueDate, postponeCount: 0, isOriginal: false, source: 'user',
+      reminderEnabled, reminderMinutes, autoSource: null,
       sortOrder: maxOrder + 1, createdAt: t, completedAt: status === 'مكتمل' ? t : null
     };
     state.tasks.push(task);
-    audit('مهمة', task.id, 'إضافة', `مهمة جديدة: «${title}» — الاستحقاق ${Dates.formatShort(dueDate)} — الأولوية ${['', 'عالية', 'متوسطة', 'منخفضة'][priority]}`);
+    audit('مهمة', task.id, 'إضافة', `مهمة جديدة: «${title}» — الاستحقاق ${Dates.formatShort(dueDate)}${dueTime != null ? ' ' + Dates.formatTime(dueTime) : ''} — الأولوية ${['', 'عالية', 'متوسطة', 'منخفضة'][priority]}${reminderEnabled ? ` — تذكير قبل ${reminderMinutes} دقيقة` : ''}`);
     commit();
     return ok({ id: task.id });
   }
@@ -204,6 +227,67 @@ export function createStore(options = {}) {
     return ok({ logId: log.id });
   }
 
+  /** يربط/يزيل المهام التلقائية لجدول اليوم المحدد دون حفظ (داخلي) */
+  function applyScheduleTaskSync(todayE) {
+    const dayIdx = Dates.dayIndex(todayE);
+    const active = state.schedule.filter(s => s.isActive && s.autoTask && s.dayIndex === dayIdx && s.startMin != null);
+    const wanted = new Map(active.map(s => [`schedule:${s.id}:${todayE}`, s]));
+    let changed = 0;
+    // إزالة مهام اليوم التلقائية غير المطلوبة (غير المكتملة فقط؛ المكتملة تبقى سجلًا)
+    const before = state.tasks.length;
+    state.tasks = state.tasks.filter(t => {
+      if (t.autoSource && t.autoSource.startsWith('schedule:') && t.dueDate === todayE && !wanted.has(t.autoSource) && t.status !== 'مكتمل') return false;
+      return true;
+    });
+    changed += before - state.tasks.length;
+    for (const [key, s] of wanted) {
+      const existing = state.tasks.find(t => t.autoSource === key);
+      if (existing) {
+        const patch = {};
+        if (existing.title !== s.title) patch.title = s.title;
+        if ((existing.description || '') !== (s.description || '')) patch.description = s.description || '';
+        if ((existing.dueTime ?? null) !== s.startMin) patch.dueTime = s.startMin;
+        if ((existing.goalId ?? null) !== (s.goalId ?? null)) patch.goalId = s.goalId ?? null;
+        if (!!existing.reminderEnabled !== !!s.remindEnabled) patch.reminderEnabled = !!s.remindEnabled;
+        if ((existing.reminderMinutes ?? 15) !== (s.remindBeforeMin ?? 10)) patch.reminderMinutes = s.remindBeforeMin ?? 10;
+        if (existing.isFixed !== !!s.isFixed) patch.isFixed = !!s.isFixed;
+        if (existing.period !== s.period) patch.period = s.period;
+        if (existing.status !== 'مكتمل' && existing.status !== 'ملغى') {
+          if (existing.dueDate !== todayE) patch.dueDate = todayE;
+          if (existing.startDate !== todayE) patch.startDate = todayE;
+        }
+        if (Object.keys(patch).length) { Object.assign(existing, patch); changed++; }
+      } else {
+        const maxOrder = state.tasks.reduce((m, x) => Math.max(m, x.sortOrder ?? 0), 0);
+        const t = now();
+        state.tasks.push({
+          id: nextId(state.tasks), title: s.title, description: s.description || '', goalId: s.goalId ?? null,
+          year: state.settings.year || 2027, quarter: 0, week: null, weekLabel: '',
+          startDate: todayE, dueDate: todayE, dueTime: s.startMin, period: s.period, priority: 2, status: 'لم يبدأ',
+          isFixed: !!s.isFixed, progress: 0, notes: '', originalStart: todayE, originalDue: todayE, postponeCount: 0,
+          isOriginal: false, source: 'schedule', autoSource: key,
+          reminderEnabled: !!s.remindEnabled, reminderMinutes: s.remindBeforeMin ?? 10,
+          sortOrder: maxOrder + 1, createdAt: t, completedAt: null
+        });
+        changed++;
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * يزامن مهام اليوم التلقائية مع بنود الجدول المرتبطة بها (بند autoTask مربوط بهدف أو بدونه).
+   * يُنشئ مهمة لليوم لكل بند نشط في يوم اليوم، ويحدّثها عند تغيّر البند، ويزيل غير المكتملة عند الحذف/الإيقاف.
+   */
+  function syncScheduleTasks(todayE = Dates.todayEpoch()) {
+    const changed = applyScheduleTaskSync(Number.isInteger(todayE) ? todayE : Dates.todayEpoch());
+    if (changed) {
+      audit('الجدول', 0, 'مزامنة', `مزامنة الجدول مع المهام: ${changed} تغييرًا في مهام اليوم`);
+      commit();
+    }
+    return ok({ changed });
+  }
+
   // =====================================================================
   // الجدول الأسبوعي (البرنامج اليومي)
   // =====================================================================
@@ -220,11 +304,20 @@ export function createStore(options = {}) {
     const description = String(input.description ?? '').trim();
     const isFixed = !!input.isFixed;
     const isActive = input.isActive === undefined ? true : !!input.isActive;
+    let goalId = input.goalId == null || input.goalId === '' || Number(input.goalId) === 0 ? null : Number(input.goalId);
+    if (goalId != null && !state.goals.some(g => g.id === goalId)) return err('الهدف المرتبط غير موجود');
+    const autoTask = !!input.autoTask;
+    const remindEnabled = !!input.remindEnabled;
+    const remindBeforeMin = clamp(intOr(Number(input.remindBeforeMin), 10), 0, 240);
     const dayName = DAYS_AR[dayIndex];
+    const goalTitle = id => (state.goals.find(g => g.id === id) || {}).title || '';
     if (input.id) {
       const old = find('schedule', input.id);
       if (!old) return err('البند غير موجود');
-      const updated = { ...old, dayIndex, period: input.period, title, description, startMin, endMin, isFixed, isActive, isCustom: true };
+      const updated = {
+        ...old, dayIndex, period: input.period, title, description, startMin, endMin, isFixed, isActive,
+        goalId, autoTask, remindEnabled, remindBeforeMin, isCustom: true
+      };
       const changes = [];
       if (old.dayIndex !== dayIndex) changes.push(`اليوم: ${DAYS_AR[old.dayIndex]} ← ${dayName}`);
       if (old.title !== title) changes.push(`العنوان: «${old.title}» ← «${title}»`);
@@ -232,7 +325,12 @@ export function createStore(options = {}) {
       if (old.period !== input.period) changes.push(`الفترة: ${old.period} ← ${input.period}`);
       if (old.isFixed !== isFixed) changes.push(isFixed ? 'حماية ككتلة ثابتة' : 'إلغاء الحماية');
       if (old.isActive !== isActive) changes.push(isActive ? 'تنشيط' : 'إيقاف');
+      if ((old.goalId ?? null) !== goalId) changes.push(`الهدف المرتبط: ${goalTitle(old.goalId) || 'بدون'} ← ${goalTitle(goalId) || 'بدون'}`);
+      if (!!old.autoTask !== autoTask) changes.push(autoTask ? 'إنشاء مهمة تلقائية' : 'إيقاف المهمة التلقائية');
+      if (!!old.remindEnabled !== remindEnabled) changes.push(remindEnabled ? `تفعيل التذكير قبل ${remindBeforeMin} دقيقة` : 'إيقاف التذكير');
       state.schedule = state.schedule.map(x => x.id === old.id ? updated : x);
+      const synced = applyScheduleTaskSync(Dates.todayEpoch());
+      if (synced) changes.push(`تحديث ${synced} مهمة تلقائية`);
       audit('الجدول', old.id, 'تعديل', `${dayName} (${input.period}) — ${changes.join('؛ ') || 'تحديث البند'}`);
       commit();
       return ok({ id: old.id });
@@ -240,10 +338,13 @@ export function createStore(options = {}) {
     const maxOrder = state.schedule.reduce((m, x) => Math.max(m, x.sortOrder || 0), 0);
     const item = {
       id: nextId(state.schedule), dayIndex, period: input.period, title, description, startMin, endMin,
-      repeatType: 'أسبوعي', isActive, isFixed, isCustom: true, sortOrder: maxOrder + 1, createdAt: now()
+      repeatType: 'أسبوعي', isActive, isFixed, isCustom: true, sortOrder: maxOrder + 1, createdAt: now(),
+      goalId, autoTask, remindEnabled, remindBeforeMin
     };
     state.schedule.push(item);
-    audit('الجدول', item.id, 'إضافة', `بند جديد ${dayName} (${input.period}): «${title}» ${Dates.formatTime(startMin)}–${Dates.formatTime(endMin)}`);
+    const synced = applyScheduleTaskSync(Dates.todayEpoch());
+    audit('الجدول', item.id, 'إضافة', `بند جديد ${dayName} (${input.period}): «${title}» ${Dates.formatTime(startMin)}–${Dates.formatTime(endMin)}`
+      + (goalId ? ` — مرتبط بهدف «${goalTitle(goalId)}»` : '') + (autoTask ? ' — مع مهمة تلقائية' : '') + (synced ? ` (${synced} مهمة)` : ''));
     commit();
     return ok({ id: item.id });
   }
@@ -252,7 +353,8 @@ export function createStore(options = {}) {
     const old = find('schedule', id);
     if (!old) return err('البند غير موجود');
     state.schedule = state.schedule.filter(x => x.id !== old.id);
-    audit('الجدول', old.id, 'حذف', `حذف بند ${DAYS_AR[old.dayIndex]} (${old.period}): «${old.title}»`);
+    const synced = applyScheduleTaskSync(Dates.todayEpoch());
+    audit('الجدول', old.id, 'حذف', `حذف بند ${DAYS_AR[old.dayIndex]} (${old.period}): «${old.title}»` + (synced ? ` — أُزيلت ${synced} مهمة تلقائية غير مكتملة` : ''));
     commit();
     return ok();
   }
@@ -261,7 +363,8 @@ export function createStore(options = {}) {
     const old = find('schedule', id);
     if (!old) return err('البند غير موجود');
     state.schedule = state.schedule.map(x => x.id === old.id ? { ...x, isActive: !!active } : x);
-    audit('الجدول', old.id, active ? 'تنشيط' : 'إيقاف', `«${old.title}»`);
+    const synced = applyScheduleTaskSync(Dates.todayEpoch());
+    audit('الجدول', old.id, active ? 'تنشيط' : 'إيقاف', `«${old.title}»` + (synced ? ` — تحديث ${synced} مهمة تلقائية` : ''));
     commit();
     return ok();
   }
@@ -333,7 +436,9 @@ export function createStore(options = {}) {
     state.goals = state.goals.filter(x => x.id !== old.id);
     let unlinked = 0;
     state.tasks = state.tasks.map(t => { if (t.goalId === old.id) { unlinked++; return { ...t, goalId: null }; } return t; });
-    audit('هدف', old.id, 'حذف', `حذف هدف: «${old.title}» (${old.quarter === 0 ? 'سنوي' : Dates.MONTHS[(old.month || 1) - 1] + ' ' + old.year})` + (unlinked ? ` — فُصل عن ${unlinked} مهمة` : ''));
+    let unlinkedSched = 0;
+    state.schedule = state.schedule.map(s => { if (s.goalId === old.id) { unlinkedSched++; return { ...s, goalId: null }; } return s; });
+    audit('هدف', old.id, 'حذف', `حذف هدف: «${old.title}» (${old.quarter === 0 ? 'سنوي' : Dates.MONTHS[(old.month || 1) - 1] + ' ' + old.year})` + (unlinked ? ` — فُصل عن ${unlinked} مهمة` : '') + (unlinkedSched ? ` و${unlinkedSched} بند جدول` : ''));
     commit();
     return ok();
   }
@@ -595,16 +700,18 @@ export function createStore(options = {}) {
     const stockQty = clamp(intOr(Number(input.stockQty), 0), 0, 1_000_000);
     const minStock = clamp(intOr(Number(input.minStock), 2), 0, 1_000_000);
     const sku = String(input.sku ?? '').trim();
+    const barcode = String(input.barcode ?? '').trim().slice(0, 120);
     const notes = String(input.notes ?? '').trim();
     const isActive = input.isActive === undefined ? true : !!input.isActive;
     const t = now();
     if (input.id) {
       const old = find('products', input.id);
       if (!old) return err('المنتج غير موجود');
-      const updated = { ...old, name, category, sku, costPrice, salePrice, stockQty, minStock, notes, isActive, updatedAt: t };
+      const updated = { ...old, name, category, sku, barcode, costPrice, salePrice, stockQty, minStock, notes, isActive, updatedAt: t };
       const changes = [];
       if (old.name !== name) changes.push(`الاسم: ${old.name} ← ${name}`);
       if (old.category !== category) changes.push(`التصنيف: ${old.category} ← ${category}`);
+      if ((old.barcode || '') !== barcode) changes.push(`الباركود: ${old.barcode || 'بدون'} ← ${barcode || 'بدون'}`);
       if (old.costPrice !== costPrice) changes.push(`التكلفة: ${Money.format(old.costPrice)} ← ${Money.format(costPrice)}`);
       if (old.salePrice !== salePrice) changes.push(`سعر البيع: ${Money.format(old.salePrice)} ← ${Money.format(salePrice)}`);
       if (old.stockQty !== stockQty) changes.push(`الكمية: ${old.stockQty} ← ${stockQty} (جرد/تعديل يدوي)`);
@@ -617,10 +724,10 @@ export function createStore(options = {}) {
       return ok({ id: old.id });
     }
     const product = {
-      id: nextId(state.products), name, category, sku, costPrice, salePrice, stockQty, minStock, notes, isActive, createdAt: t, updatedAt: t
+      id: nextId(state.products), name, category, sku, barcode, costPrice, salePrice, stockQty, minStock, notes, isActive, createdAt: t, updatedAt: t
     };
     state.products.push(product);
-    audit('مخزون', product.id, 'إضافة', `إضافة منتج: ${name} (${category}) — الكمية ${stockQty}، التكلفة ${Money.format(costPrice)}، سعر البيع ${Money.format(salePrice)}`);
+    audit('مخزون', product.id, 'إضافة', `إضافة منتج: ${name} (${category}) — الكمية ${stockQty}، التكلفة ${Money.format(costPrice)}، سعر البيع ${Money.format(salePrice)}${barcode ? `، الباركود ${barcode}` : ''}`);
     commit();
     return ok({ id: product.id });
   }
@@ -1043,6 +1150,31 @@ export function createStore(options = {}) {
     return ok();
   }
 
+  const NOTIFY_SWITCHES = {
+    notifyTaskItems: 'تذكير المهام في وقتها المحدد',
+    notifyScheduleItems: 'تذكير بنود الجدول في وقت بدايتها',
+    notifyLowStock: 'تنبيه المخزون المنخفض',
+    autoBackupEnabled: 'النسخ الاحتياطي التلقائي داخل المتصفح'
+  };
+
+  /** يعدّل مفاتيح التذكير والنسخ التلقائي */
+  function setNotifyOptions(patch = {}) {
+    const next = { ...state.settings };
+    const parts = [];
+    for (const [k, label] of Object.entries(NOTIFY_SWITCHES)) {
+      if (!(k in patch)) continue;
+      const v = !!patch[k];
+      if (next[k] === v) continue;
+      next[k] = v;
+      parts.push(`${label}: ${v ? 'مفعّل' : 'متوقف'}`);
+    }
+    if (!parts.length) return ok();
+    state.settings = next;
+    audit('إعداد', 0, 'تعديل', parts.join('؛ '));
+    commit();
+    return ok();
+  }
+
   // =====================================================================
   // النسخ الاحتياطي والتصدير
   // =====================================================================
@@ -1107,7 +1239,7 @@ export function createStore(options = {}) {
   }
 
   function resetToSeed() {
-    state = createInitialState(now(), Dates.todayEpoch());
+    state = freshState();
     commit();
     return ok();
   }
@@ -1123,7 +1255,7 @@ export function createStore(options = {}) {
     // tasks
     saveTask, toggleTask, deleteTask, postponeTask,
     // schedule
-    saveScheduleItem, deleteScheduleItem, setScheduleActive,
+    saveScheduleItem, deleteScheduleItem, setScheduleActive, syncScheduleTasks,
     // goals
     saveGoal, updateGoalProgress, deleteGoal,
     // finance
@@ -1140,6 +1272,6 @@ export function createStore(options = {}) {
     saveNote, deleteNote, saveReview, saveMonthNote,
     // settings
     setTheme, setSafetyValve, setReviewTime, setDebtAlertDays,
-    setNumeralStyle, setHijriEnabled, setNotifications, setNotifyTime
+    setNumeralStyle, setHijriEnabled, setNotifications, setNotifyTime, setNotifyOptions
   };
 }

@@ -2,7 +2,7 @@
 
 export const APP_NAME = 'مذكرتي 2027';
 export const APP_TAGLINE = 'التخلية قبل التحلية';
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.1';
 
 // ------------------------------ ثوابت ------------------------------
 export const GOAL_FIELDS = ['إيماني', 'مهني', 'علمي', 'شخصي', 'مالي'];

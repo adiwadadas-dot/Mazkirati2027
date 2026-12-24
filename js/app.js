@@ -20,6 +20,14 @@ import {
   showAppNotification, maybeNotify, syncReminderSnapshot, syncReminderSnapshotThrottled,
   registerPeriodicSync, unregisterPeriodicSync
 } from './notify.js';
+import { buildPrintDocument } from './print.js';
+import { encryptBackup, decryptBackup, isEncryptedEnvelope } from './crypto.js';
+import {
+  pinEnabled, readPinRecord, writePinRecord, createPinRecord, verifyPinRecord,
+  markSessionUnlocked, clearSessionUnlocked, shouldShowLock, validPinFormat
+} from './lock.js';
+import { normalizeSyncConfig, validSyncConfig, pushToCloud, pullFromCloud } from './sync.js';
+import { saveAutoBackup, listAutoBackups, readAutoBackup, AUTO_MAX_DAYS } from './backup.js';
 
 // ------------------------------ الحالة ------------------------------
 const store = createStore();
@@ -30,6 +38,8 @@ store.subscribe(s => {
   state = s;
   render();
   syncReminderSnapshotThrottled(state);
+  queueAutoBackup();
+  queueAutoSyncPush();
 });
 
 const view = {
@@ -124,6 +134,7 @@ function renderAppbar() {
       <div class="appbar-title">${esc(APP_NAME)}</div>
       <div class="appbar-sub">${esc(subtitle)}</div>
     </div>
+    ${pinEnabled() ? `<button type="button" class="appbar-btn" data-action="lock-now" aria-label="قفل التطبيق">${icon('lock')}<span>قفل</span></button>` : ''}
     ${isStandalone() ? '' : `<button type="button" class="appbar-btn" data-action="install">${icon('install')}<span>تثبيت</span></button>`}
   `;
 }
@@ -313,7 +324,9 @@ document.addEventListener('input', e => {
   }
 });
 
-window.addEventListener('hashchange', () => render());
+window.addEventListener('hashchange', () => {
+  if (!document.documentElement.classList.contains('app-locked')) render();
+});
 
 // ------------------------------ التثبيت وعامل الخدمة ------------------------------
 let deferredPrompt = null;
@@ -361,6 +374,7 @@ async function doInstall() {
 
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  if (document.documentElement.dataset.single === '1') return; // نسخة الملف الواحد لا تستخدم عامل خدمة
   window.addEventListener('load', async () => {
     try {
       const reg = await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
@@ -380,10 +394,183 @@ function registerServiceWorker() {
 }
 
 function init() {
-  render();
+  if (shouldShowLock()) showLockScreen();
+  else render();
+  maybeAutoBackup(true);
   registerServiceWorker();
   maybeNotify(state);
   setInterval(() => maybeNotify(state), 60 * 1000);
+}
+
+// =====================================================================
+// قفل التطبيق (PIN) والنسخ التلقائي
+// =====================================================================
+function showLockScreen(errorMsg = '') {
+  let root = document.getElementById('lock-root');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'lock-root';
+    document.body.appendChild(root);
+  }
+  root.innerHTML = `<div class="lock-screen">
+    <form class="lock-card" id="lock-form" autocomplete="off">
+      <div class="lock-logo">${icon('lock')}</div>
+      <h1>التطبيق مقفل</h1>
+      <p class="small muted">أدخل رمز PIN المكوّن من 4 إلى 8 أرقام لفتح «${esc(APP_NAME)}».</p>
+      <input class="input lock-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" name="pin" autocomplete="current-password" required aria-label="رمز PIN" placeholder="••••">
+      ${errorMsg ? `<div class="form-note warn" role="alert">${esc(errorMsg)}</div>` : ''}
+      <button type="submit" class="btn block" style="margin-top:10px">فتح التطبيق</button>
+    </form>
+  </div>`;
+  document.documentElement.classList.add('app-locked');
+  const input = root.querySelector('input');
+  const form = root.querySelector('form');
+  if (input) setTimeout(() => input.focus(), 50);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    try {
+      const valid = await verifyPinRecord(readPinRecord(), String(input.value || '').trim());
+      if (!valid) {
+        showLockScreen('رمز PIN غير صحيح');
+        return;
+      }
+    } catch (err) {
+      showLockScreen(err.message || 'تعذر التحقق من الرمز');
+      return;
+    }
+    markSessionUnlocked();
+    root.remove();
+    document.documentElement.classList.remove('app-locked');
+    render();
+    maybeNotify(state);
+    syncReminderSnapshot(state);
+  });
+}
+
+let lastAutoBackupAt = 0;
+let autoBackupTimer = 0;
+
+function maybeAutoBackup(force = false) {
+  if (!state || !state.settings || state.settings.autoBackupEnabled === false) return;
+  if (typeof localStorage === 'undefined') return;
+  const t = Date.now();
+  if (!force && t - lastAutoBackupAt < 4000) return;
+  lastAutoBackupAt = t;
+  saveAutoBackup(localStorage, state, isoDate(TODAY));
+}
+
+function queueAutoBackup() {
+  maybeAutoBackup();
+  clearTimeout(autoBackupTimer);
+  autoBackupTimer = setTimeout(() => {
+    autoBackupTimer = 0;
+    maybeAutoBackup(true);
+  }, 4500);
+}
+
+// ------------------------------ المزامنة السحابية (اختيارية) ------------------------------
+const SYNC_KEY = 'mazkirati2027.sync.v1';
+const SYNC_LAST_KEY = 'mazkirati2027.sync.last';
+let syncPushTimer = 0;
+let syncPushing = false;
+
+function readSyncCfg() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SYNC_KEY) || '{}') || {};
+    return { ...normalizeSyncConfig(raw), autoPush: !!raw.autoPush };
+  } catch (e) {
+    return { url: '', id: '', pass: '', autoPush: false };
+  }
+}
+
+function saveSyncCfg(cfg) {
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify(cfg)); } catch (e) { /* تجاهل */ }
+}
+
+function markSynced() {
+  try { localStorage.setItem(SYNC_LAST_KEY, String(Date.now())); } catch (e) { /* تجاهل */ }
+}
+
+function lastSyncLabel() {
+  try {
+    const v = Number(localStorage.getItem(SYNC_LAST_KEY) || 0);
+    return v ? Dates.timestamp(v) : 'لم يتم بعد';
+  } catch (e) {
+    return '';
+  }
+}
+
+function queueAutoSyncPush() {
+  const cfg = readSyncCfg();
+  if (!cfg.autoPush || !cfg.url || !cfg.id || !cfg.pass) return;
+  clearTimeout(syncPushTimer);
+  syncPushTimer = setTimeout(async () => {
+    if (syncPushing) return;
+    syncPushing = true;
+    try {
+      await pushToCloud(store.exportJson(), cfg);
+      markSynced();
+      queueAutoSyncPush._warned = false;
+      if (view.route === 'settings') render();
+    } catch (e) {
+      if (!queueAutoSyncPush._warned) {
+        queueAutoSyncPush._warned = true;
+        toast('تعذر الرفع التلقائي للسحابة — تحقق من الخادم والاتصال', 'err');
+      }
+    } finally {
+      syncPushing = false;
+    }
+  }, 8000);
+}
+
+// ------------------------------ الطباعة وتصدير PDF ------------------------------
+function collectPageCss() {
+  let css = '';
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      for (const rule of Array.from(sheet.cssRules)) css += rule.cssText + '\n';
+    } catch (e) { /* ورقة أنماط من أصل آخر: تجاهل */ }
+  }
+  try {
+    const fontBase = new URL('./fonts/', location.href).href;
+    css = css.replace(/url\((['"]?)\.\.\/fonts\//g, `url($1${fontBase}`);
+  } catch (e) { /* تجاهل */ }
+  return css;
+}
+
+function printCurrentView() {
+  const host = document.getElementById('view');
+  if (!host) return;
+  const title = view.route === 'home' ? 'الملخص اليومي' : (ROUTE_TITLES[view.route] || 'تقرير');
+  const subtitle = `${Dates.formatFull(TODAY)}${state.settings.hijriEnabled ? ' • ' + Hijri.format(TODAY) : ''}`;
+  const doc = buildPrintDocument({
+    title: `${APP_NAME} — ${title}`,
+    subtitle,
+    bodyHtml: host.innerHTML,
+    cssText: collectPageCss(),
+    generatedAtLabel: Dates.timestamp(Date.now())
+  });
+  const old = document.getElementById('print-frame');
+  if (old) old.remove();
+  const frame = document.createElement('iframe');
+  frame.id = 'print-frame';
+  frame.setAttribute('aria-hidden', 'true');
+  frame.tabIndex = -1;
+  frame.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
+  frame.srcdoc = doc;
+  frame.onload = () => {
+    setTimeout(() => {
+      try {
+        frame.contentWindow.focus();
+        frame.contentWindow.print();
+      } catch (e) {
+        toast('تعذر فتح نافذة الطباعة', 'err');
+      }
+      setTimeout(() => { if (frame.parentNode) frame.remove(); }, 60000);
+    }, 250);
+  };
+  document.body.appendChild(frame);
+  toast('اختر «حفظ كـ PDF» من نافذة الطباعة');
 }
 
 // =====================================================================
@@ -533,7 +720,10 @@ function taskRow(t) {
         <span>${esc(PRIORITIES[t.priority - 1] || '')}</span>
         <span>•</span>
         <span>${esc(Dates.formatShort(t.dueDate))}</span>
+        ${t.dueTime != null ? `<span>${esc(Dates.formatTime(t.dueTime))}</span>` : ''}
         ${overdue ? badge('متأخرة', 'red') : ''}
+        ${t.reminderEnabled && t.dueTime != null ? badge('تذكير', 'gray') : ''}
+        ${t.autoSource ? badge('من الجدول', 'blue') : ''}
         ${t.isFixed ? badge('ثابتة', 'orange') : ''}
         ${t.status === 'قيد التنفيذ' ? badge('قيد التنفيذ', 'blue') : ''}
         ${t.status === 'مؤجل' ? badge('مؤجلة', 'orange') : ''}
@@ -650,6 +840,7 @@ function viewCalendar() {
   const dayDebts = state.debts.filter(d => d.dueDate === sel && !d.archived);
   const review = state.reviews.find(r => r.date === sel);
   const sched = state.schedule.filter(s => s.dayIndex === Dates.dayIndex(sel) && s.isActive).sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+  const goalTitleOf = id => (state.goals.find(g => g.id === id) || {}).title || '';
   const nowMin = Dates.nowMinutes();
 
   return pageHead('التقويم', `${state.tasks.length} مهمة • ${state.emergencies.length} عمل طارئ`)
@@ -699,6 +890,11 @@ function viewCalendar() {
         <div class="sp-title">
           <span class="sp-period">${esc(s.period)} ${s.isFixed ? badge('ثابت محمي', 'orange') : ''} ${isNow ? badge('الآن', 'green') : ''}</span>
           ${esc(s.title)}
+          <div class="row wrap" style="gap:4px;margin:2px 0">
+            ${s.goalId ? badge(`هدف: ${goalTitleOf(s.goalId)}`, 'blue') : ''}
+            ${s.autoTask ? badge('مهمة تلقائية', 'green') : ''}
+            ${s.remindEnabled ? badge(`تذكير قبل ${s.remindBeforeMin ?? 10} د`, 'gray') : ''}
+          </div>
           <div class="tiny muted">${esc(s.description || '')}</div>
         </div>
         <div class="sp-actions">
@@ -719,7 +915,7 @@ function viewCalendar() {
         ${items.map(s => `
           <div class="sched-period ${s.isActive ? '' : 'inactive'}">
             <div class="sp-time">${esc(Dates.formatTime(s.startMin))}–${esc(Dates.formatTime(s.endMin))}</div>
-            <div class="sp-title"><span class="sp-period">${esc(s.period)} ${s.isFixed ? badge('ثابت', 'orange') : ''} ${s.isActive ? '' : badge('موقوف', 'gray')}</span>${esc(s.title)}</div>
+            <div class="sp-title"><span class="sp-period">${esc(s.period)} ${s.isFixed ? badge('ثابت', 'orange') : ''} ${s.isActive ? '' : badge('موقوف', 'gray')} ${s.autoTask ? badge('مهمة تلقائية', 'green') : ''} ${s.goalId ? badge(`هدف: ${goalTitleOf(s.goalId)}`, 'blue') : ''} ${s.remindEnabled ? badge('تذكير', 'gray') : ''}</span>${esc(s.title)}</div>
             <div class="sp-actions">
               ${iconAction('edit', 'schedule-edit', s.id, 'تعديل البند')}
             </div>
@@ -996,6 +1192,7 @@ function viewShop() {
       <div class="kpi-line"><span class="k">هامش الربح للقطعة</span><span class="v ${pr.salePrice - pr.costPrice >= 0 ? 'pos' : 'neg'}">${Money.format(pr.salePrice - pr.costPrice)}</span></div>
       <div class="li-sub">
         ${pr.sku ? `<span>رمز: ${esc(pr.sku)}</span>` : ''}
+        ${pr.barcode ? `<span>باركود: ${esc(pr.barcode)}</span>` : ''}
         <span>حد التنبيه: ${pr.minStock}</span>
         ${pr.notes ? `<span>• ${esc(pr.notes)}</span>` : ''}
       </div>
@@ -1011,7 +1208,8 @@ function viewShop() {
     action: `<button type="button" class="btn small" data-action="product-new">${icon('plus')} منتج جديد</button>`
   });
 
-  return pageHead('المحل والمخزون', 'بيع وتصليح • لا تُنشأ معاملات مالية تلقائيًا')
+  return pageHead('المحل والمخزون', 'بيع وتصليح • لا تُنشأ معاملات مالية تلقائيًا',
+      `<button type="button" class="btn small ghost" data-action="barcode-scan">${icon('search')} مسح باركود</button>`)
     + `<div class="grid-2" style="margin-bottom:10px">
         ${statBox('مبيعات الشهر', Money.format(totals.revenue), 'green')}
         ${statBox('ربح الشهر', Money.format(totals.profit), totals.profit >= 0 ? 'green' : 'red')}
@@ -1022,7 +1220,7 @@ function viewShop() {
         ${chipBtn(`العمليات (${ops.length})`, view.shopTab === 'ops', 'shop-tab', 'ops')}
         ${chipBtn(`المخزون (${products.length})`, view.shopTab === 'products', 'shop-tab', 'products')}
       </div>`
-    + (low.length && view.shopTab === 'products' ? `<div class="banner warn">${icon('warning')}<span>${low.length} سلعة وصلت إلى حد التنبيه أو أقل: ${low.map(x => esc(x.name)).join('، ')}</span></div>` : '')
+    + (low.length ? `<div class="banner warn">${icon('warning')}<span>${low.length} سلعة وصلت إلى حد التنبيه أو أقل: ${low.map(x => esc(x.name)).join('، ')}</span></div>` : '')
     + (view.shopTab === 'ops' ? opsHtml : productsHtml);
 }
 
@@ -1444,7 +1642,7 @@ function viewMore() {
         <p class="small">«${esc(APP_NAME)}» — نسخة الويب القابلة للتثبيت (PWA) من تطبيق أندرويد «${esc(APP_NAME)}: التخلية قبل التحلية». كل البيانات محفوظة في هذا المتصفح فقط، دون خادم ودون حساب.</p>
         <p class="tiny muted" style="margin-top:8px">الإصدار ${esc(APP_VERSION)} • تعمل دون اتصال بعد أول فتح • يمكن تصدير نسخة احتياطية من الإعدادات.</p>
         <div class="inline-actions" style="margin-top:10px">
-          <a class="btn small ghost" href="./download/Mazkirati2027-v1.0.0-debug.apk" download>${icon('download')} تطبيق أندرويد (APK)</a>
+          <a class="btn small ghost" href="./download/Mazkirati2027-v1.1.0-debug.apk" download>${icon('download')} تطبيق أندرويد (APK)</a>
           <button type="button" class="btn small ghost" data-action="go" data-value="settings">${icon('settings')} الإعدادات</button>
         </div>
       `);
@@ -1486,13 +1684,134 @@ function notificationsCard() {
   } else if (perm === 'denied') {
     controls = '<div class="form-note warn" style="margin:8px 0 0">افتح إعدادات الموقع في المتصفح واسمح بالإشعارات، ثم أعد تحميل التطبيق.</div>';
   }
+  const optRow = (key, ic, title, sub) => settingRow({
+    ic, title, sub, action: 'settings-notify-opt', value: key,
+    right: badge(state.settings[key] !== false ? 'مفعّل' : 'متوقف', state.settings[key] !== false ? 'green' : 'gray')
+  });
   return card(`
     <div class="card-title" style="margin-bottom:4px">${icon('bell')}<span>الإشعارات والتذكيرات</span><span class="spacer"></span>${badge(enabled ? 'مفعّلة' : 'متوقفة', enabled ? 'green' : 'gray')}</div>
     <p class="small muted" style="margin-bottom:6px">${esc(statusText)}</p>
-    ${perm === 'granted' ? settingRow({ ic: 'clock', title: 'وقت التذكير اليومي', sub: Dates.formatTime(state.settings.notifyTimeMin), action: 'settings-notify-time' }) : ''}
+    ${perm === 'granted' ? settingRow({ ic: 'clock', title: 'وقت التذكير اليومي المجمّع', sub: Dates.formatTime(state.settings.notifyTimeMin), action: 'settings-notify-time' }) : ''}
+    ${optRow('notifyTaskItems', 'tasks', 'تذكير المهام في وقتها', 'قبل وقت التنفيذ بالمهلة المحددة لكل مهمة')}
+    ${optRow('notifyScheduleItems', 'calendar', 'تذكير بنود الجدول', 'قبل بداية البند في يومه')}
+    ${optRow('notifyLowStock', 'warning', 'تنبيه المخزون المنخفض', 'سلع عند حد التنبيه أو أقل')}
     ${controls}
-    <p class="tiny muted" style="margin-top:8px">تعمل الإشعارات والمتصفح مفتوح، أو في الخلفية إذا دعم المتصفح «المزامنة الدورية» بعد تثبيت التطبيق. لا يوجد خادم دفع، لذا لا إشعارات فورية خارج ذلك.</p>
+    <p class="tiny muted" style="margin-top:8px">تعمل الإشعارات والمتصفح مفتوح، أو في الخلفية إذا دعم المتصفح «المزامنة الدورية» بعد تثبيت التطبيق. لا يوجد خادم دفع مدفوع/مُدار: لا تصل إشعارات فورية والتطبيق مغلق تمامًا خارج دعم المتصفح.</p>
   `);
+}
+
+// ------------------------------ قفل PIN ------------------------------
+function pinCard() {
+  const enabled = pinEnabled();
+  return card(`
+    <div class="card-title" style="margin-bottom:4px">${icon('lock')}<span>قفل التطبيق (PIN)</span><span class="spacer"></span>${badge(enabled ? 'مفعّل' : 'غير مفعّل', enabled ? 'green' : 'gray')}</div>
+    <p class="small muted" style="margin-bottom:6px">${enabled
+      ? 'يُطلب الرمز عند كل فتح جديد للتطبيق في هذا المتصفح. القفل يحمي الشاشة فقط ولا يشفّر البيانات المحفوظة محليًا.'
+      : 'احمِ شاشة التطبيق برمز من 4 إلى 8 أرقام عند فتحه على هذا الجهاز.'}</p>
+    ${enabled
+      ? settingRow({ ic: 'edit', title: 'تغيير رمز PIN', action: 'pin-change' })
+        + settingRow({ ic: 'close', title: 'إلغاء قفل PIN', sub: 'يتطلب إدخال الرمز الحالي', action: 'pin-disable' })
+        + settingRow({ ic: 'lock', title: 'قفل التطبيق الآن', action: 'lock-now' })
+      : settingRow({ ic: 'lock', title: 'تعيين رمز PIN', action: 'pin-set' })}
+    <p class="tiny muted" style="margin-top:8px">عند نسيان الرمز لا يمكن استعادته؛ يمكن مسح بيانات الموقع (ستفقد البيانات غير المصدَّرة). احفظ نسخة احتياطية دائمًا.</p>
+  `);
+}
+
+// ------------------------------ النسخ الاحتياطي ------------------------------
+function backupCard() {
+  const autos = listAutoBackups(localStorage);
+  const on = state.settings.autoBackupEnabled !== false;
+  return card(`
+    ${settingRow({ ic: 'backup', title: 'تصدير نسخة احتياطية (JSON)', sub: 'كل البيانات: مهام، مال، ديون، محل، ملاحظات...', action: 'backup-export' })}
+    ${settingRow({ ic: 'lock', title: 'تصدير نسخة مشفّرة (.mzk.json)', sub: 'AES-GCM 256 بعبارة مرور — مناسبة للنقل أو الرفع للسحابة', action: 'backup-enc-export' })}
+    ${settingRow({ ic: 'restore', title: 'استيراد نسخة احتياطية', sub: 'يقبل JSON العادية والمشفّرة .mzk.json', action: 'backup-import' })}
+    ${settingRow({ ic: 'download', title: 'تصدير المعاملات (CSV)', sub: 'لفتحها في إكسل أو Google Sheets', action: 'backup-csv' })}
+    ${settingRow({ ic: 'refresh', title: 'النسخ التلقائي داخل المتصفح', sub: on ? `مفعّل • لقطات محلية لآخر ${AUTO_MAX_DAYS} أيام (${autos.length} متاحة) — غير مشفّرة` : 'متوقف', action: 'settings-auto-backup', right: badge(on ? 'مفعّل' : 'متوقف', on ? 'green' : 'gray') })}
+    ${autos.length ? `<div class="auto-backup-list">${autos.map(a => `<div class="row between" style="gap:8px;padding:7px 0;border-top:1px solid var(--outline-variant)">
+        <span class="small">${esc(a.day)} <span class="tiny muted">• ${Math.max(1, Math.round(a.bytes / 1024))} ك.ب</span></span>
+        <button type="button" class="btn small ghost" data-action="auto-backup-restore" data-value="${attr(a.day)}">استعادة</button>
+      </div>`).join('')}</div>` : ''}
+    ${settingRow({ ic: 'refresh', title: 'إعادة تعيين إلى الخطة الأصلية', sub: 'يمسح كل تعديلاتك وبياناتك المحلية', action: 'backup-reset' })}
+    <input type="file" id="import-file" accept="application/json,.json" hidden data-change="import-file">
+  `);
+}
+
+// ------------------------------ المزامنة السحابية ------------------------------
+function syncCard() {
+  const cfg = readSyncCfg();
+  const configured = !!(cfg.url && cfg.id && cfg.pass);
+  return card(`
+    <div class="card-title" style="margin-bottom:4px">${icon('refresh')}<span>المزامنة السحابية (اختيارية)</span><span class="spacer"></span>${badge(configured ? 'مهيّأة' : 'غير مهيّأة', configured ? 'green' : 'gray')}</div>
+    <p class="small muted" style="margin-bottom:6px">${configured
+      ? `الخادم: ${esc(cfg.url)}<br>رمز المزامنة: ${esc(cfg.id)} • آخر رفع: ${esc(lastSyncLabel())}`
+      : 'لمزامنة نسخة مشفّرة بين الهاتف والويب عبر خادمك الخاص (sync-server/server.mjs). الخادم يخزّن بيانات مشفّرة فقط ولا يعرف عبارة المرور.'}</p>
+    ${settingRow({ ic: 'settings', title: configured ? 'تعديل إعدادات المزامنة' : 'إعداد المزامنة', action: 'sync-config' })}
+    ${configured ? `
+      <div class="inline-actions" style="margin-top:8px">
+        <button type="button" class="btn small" data-action="sync-push">رفع الآن</button>
+        <button type="button" class="btn small ghost" data-action="sync-pull">جلب واستبدال</button>
+      </div>
+      <p class="tiny muted" style="margin-top:6px">${cfg.autoPush ? 'الرفع التلقائي مفعّل بعد كل تعديل (خلال ثوانٍ).' : 'الرفع يدوي — يمكنك تفعيل الرفع التلقائي من الإعداد.'} عبارة المرور محفوظة في هذا المتصفح فقط ولا تُصدَّر مع النسخ الاحتياطية.</p>` : ''}
+  `);
+}
+
+function sheetPinForm(mode) {
+  const changing = mode === 'change' || mode === 'disable';
+  const title = mode === 'disable' ? 'إلغاء قفل PIN' : mode === 'change' ? 'تغيير رمز PIN' : 'تعيين رمز PIN';
+  const newFields = mode === 'disable' ? '' : `
+      <div class="field"><label>رمز PIN الجديد (4–8 أرقام)</label><input class="input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" name="newPin" autocomplete="new-password" required></div>
+      <div class="field"><label>تأكيد رمز PIN الجديد</label><input class="input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" name="confirmPin" autocomplete="new-password" required></div>`;
+  openSheet({
+    title,
+    body: `<form data-form="${mode === 'disable' ? 'pin-disable' : 'pin-set'}">
+      ${changing ? `<div class="field"><label>رمز PIN الحالي</label><input class="input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" name="currentPin" autocomplete="current-password" required></div>` : ''}
+      ${newFields}
+      <div class="form-note">${mode === 'disable'
+        ? 'أدخل الرمز الحالي للتأكيد. يمكنك إعادة تعيين الرمز بإلغاء القفل ثم تعيين رمز جديد.'
+        : 'أرقام فقط من 4 إلى 8 خانات. لا تُحفظ العبارة نفسها بل بصمة SHA-256 مع ملح عشوائي. القفل يحمي شاشة التطبيق على هذا الجهاز فقط.'}</div>
+      ${formButtons(mode === 'disable' ? 'إلغاء القفل' : 'حفظ الرمز')}
+    </form>`
+  });
+}
+
+function sheetExportEncrypted() {
+  openSheet({
+    title: 'تصدير نسخة مشفّرة',
+    body: `<form data-form="backup-enc">
+      <div class="field"><label>عبارة المرور (6 أحرف على الأقل)</label><input class="input" type="password" name="pass" autocomplete="new-password" minlength="6" required></div>
+      <div class="field"><label>تأكيد عبارة المرور</label><input class="input" type="password" name="pass2" autocomplete="new-password" minlength="6" required></div>
+      <div class="form-note">تُشفَّر النسخة في متصفحك بـ AES-GCM 256 ومفتاح مشتق بـ PBKDF2-SHA256. احفظ عبارة المرور في مكان آمن؛ لا يمكن استعادة الملف بدونها.</div>
+      ${formButtons('تشفير وتنزيل')}
+    </form>`
+  });
+}
+
+let pendingEncryptedBackup = null;
+
+function sheetDecryptBackup() {
+  openSheet({
+    title: 'استيراد نسخة مشفّرة',
+    body: `<form data-form="backup-dec">
+      <div class="field"><label>عبارة مرور النسخة</label><input class="input" type="password" name="pass" autocomplete="current-password" required></div>
+      <div class="form-note">بعد فك التشفير سيتم استبدال البيانات المحلية الحالية بمحتوى النسخة.</div>
+      ${formButtons('فك التشفير واستيراد')}
+    </form>`
+  });
+}
+
+function sheetSyncConfig() {
+  const cfg = readSyncCfg();
+  openSheet({
+    title: 'إعدادات المزامنة السحابية',
+    body: `<form data-form="sync-config">
+      ${textField('url', cfg.url, 'رابط الخادم', { required: true, placeholder: 'http://localhost:8787 أو https://...' })}
+      ${textField('id', cfg.id, 'رمز المزامنة (6–64 حرفًا لاتينيًا/رقمًا)', { required: true, placeholder: 'مثال: bayt-2027' })}
+      <div class="field"><label>عبارة مرور المزامنة (8 أحرف على الأقل)</label><input class="input" type="password" name="pass" autocomplete="off" minlength="8" required value="${attr(cfg.pass)}"></div>
+      <label class="check"><input type="checkbox" name="autoPush" ${cfg.autoPush ? 'checked' : ''}> رفع تلقائي بعد كل تعديل</label>
+      <div class="form-note">استخدم نفس الرابط والرمز وعبارة المرور على الهاتف والويب. البيانات تُشفَّر في المتصفح قبل الرفع (AES-GCM + PBKDF2). شغّل الخادم محليًا: <code dir="ltr">node sync-server/server.mjs</code> ثم استخدم رابطه. لا يوجد خادم سحابي مجاني مضمّن داخل التطبيق.</div>
+      ${formButtons('حفظ الإعدادات')}
+    </form>`
+  });
 }
 
 function viewSettings() {
@@ -1524,17 +1843,14 @@ function viewSettings() {
       `)}
     </div>`
     + `<div class="settings-group">${notificationsCard()}</div>`
+    + `<div class="settings-group">${pinCard()}</div>`
+    + `<div class="settings-group">${backupCard()}</div>`
+    + `<div class="settings-group">${syncCard()}</div>`
     + `<div class="settings-group">
       ${card(`
-        ${settingRow({ ic: 'backup', title: 'تصدير نسخة احتياطية (JSON)', sub: 'كل البيانات: مهام، مال، ديون، محل، ملاحظات...', action: 'backup-export' })}
-        ${settingRow({ ic: 'restore', title: 'استيراد نسخة احتياطية', sub: 'من ملف JSON صدّرته من التطبيق', action: 'backup-import' })}
-        ${settingRow({ ic: 'download', title: 'تصدير المعاملات (CSV)', sub: 'لفتحها في إكسل أو Google Sheets', action: 'backup-csv' })}
-        ${settingRow({ ic: 'refresh', title: 'إعادة تعيين إلى الخطة الأصلية', sub: 'يمسح كل تعديلاتك وبياناتك المحلية', action: 'backup-reset' })}
-        <input type="file" id="import-file" accept="application/json,.json" hidden data-change="import-file">
+        ${settingRow({ ic: 'print', title: 'طباعة الشاشة الحالية / حفظ PDF', sub: 'مستند عربي منسق للطباعة — اختر «حفظ كـ PDF» من نافذة الطباعة', action: 'print-view' })}
+        ${settingRow({ ic: 'download', title: 'تطبيق أندرويد (APK)', sub: 'نفس التطبيق الأصلي لهواتف أندرويد', href: './download/Mazkirati2027-v1.1.0-debug.apk' })}
       `)}
-    </div>`
-    + `<div class="settings-group">
-      ${card(settingRow({ ic: 'download', title: 'تطبيق أندرويد (APK)', sub: 'نفس التطبيق الأصلي لهواتف أندرويد', href: './download/Mazkirati2027-v1.0.0-debug.apk' }))}
     </div>`
     + `<div class="settings-group">
       ${card(`
@@ -1546,7 +1862,7 @@ function viewSettings() {
         </div>
         <div class="setting-row" style="cursor:default">
           <span class="sr-icon">${icon('lock')}</span>
-          <span class="sr-main"><span class="sr-title">الخصوصية</span><span class="sr-sub">كل شيء محلي في هذا المتصفح — لا حساب ولا إرسال لأي خادم. أفرغ بيانات الموقع فتفقد البيانات، لذا صدّر نسخة احتياطية.</span></span>
+          <span class="sr-main"><span class="sr-title">الخصوصية</span><span class="sr-sub">كل شيء محلي في هذا المتصفح افتراضيًا — لا حساب ولا إرسال لأي خادم إلا إذا فعّلت المزامنة السحابية الاختيارية (تُرسل بيانات مشفّرة). أفرغ بيانات الموقع فتفقد البيانات، لذا صدّر نسخة احتياطية.</span></span>
         </div>
         <div class="setting-row" style="cursor:default">
           <span class="sr-icon">${icon('book')}</span>
@@ -1629,13 +1945,18 @@ function sheetTask(task = null, presetDay = null) {
         ${dateField('startDate', t.startDate ?? t.dueDate ?? presetDay ?? TODAY, 'تاريخ البداية')}
       </div>
       <div class="row-2">
+        ${timeField('dueTime', t.dueTime ?? null, 'وقت التنفيذ (اختياري)')}
+        ${numberField('reminderMinutes', t.reminderMinutes ?? 15, 'التذكير قبل (دقيقة)', { min: 0, max: 240 })}
+      </div>
+      <label class="check"><input type="checkbox" name="reminderEnabled" ${t.reminderEnabled ? 'checked' : ''}> إرسال تذكير للمهمة في وقتها</label>
+      <div class="row-2">
         ${selectField('period', 'الفترة', opts(TASK_PERIODS, t.period || 'غير محدد'))}
         ${selectField('priority', 'الأولوية', opts([1, 2, 3].map(p => ({ value: p, label: PRIORITIES[p - 1] })), t.priority || 2))}
       </div>
       ${selectField('status', 'الحالة', opts(TASK_STATUSES, t.status || 'لم يبدأ'))}
       ${areaField('notes', t.notes, 'ملاحظات', 2)}
       <label class="check"><input type="checkbox" name="isFixed" ${t.isFixed ? 'checked' : ''}> كتلة ثابتة محمية</label>
-      <div class="form-note">لا تُلغى المهام تلقائيًا، والطوارئ لا تنقلها إلا بخيارك وسبب مكتوب.</div>
+      <div class="form-note">يصلك التذكير والتطبيق مفتوح، أو في الخلفية إن دعم المتصفح «المزامنة الدورية». يحتاج التذكير إلى وقت تنفيذ. لا تُلغى المهام تلقائيًا، والطوارئ لا تنقلها إلا بخيارك وسبب مكتوب.</div>
       ${logs.length ? `<details class="form-note" style="margin-top:10px">
         <summary style="cursor:pointer;font-weight:700">سجل التأجيل (${logs.length})</summary>
         ${logs.slice(0, 8).map(l => `<div class="tiny" style="margin-top:6px">${esc(Dates.formatShort(l.oldDate))} ← ${esc(Dates.formatShort(l.newDate))}${l.toSafetyValve ? ' (صمام الأمان)' : ''} — ${esc(l.reason)}</div>`).join('')}
@@ -1772,7 +2093,10 @@ Object.assign(FORMS, {
       priority: Number(fd.get('priority')),
       status: fd.get('status'),
       notes: fd.get('notes'),
-      isFixed: fd.get('isFixed') === 'on'
+      isFixed: fd.get('isFixed') === 'on',
+      dueTime: fd.get('dueTime') || null,
+      reminderEnabled: fd.get('reminderEnabled') === 'on',
+      reminderMinutes: Number(fd.get('reminderMinutes')) || 0
     }), 'تم حفظ المهمة');
   },
 
@@ -1958,8 +2282,8 @@ function sheetPayment(debt) {
 // =====================================================================
 // المحل
 // =====================================================================
-function sheetProduct(product = null) {
-  const p = product || {};
+function sheetProduct(product = null, preset = null) {
+  const p = product || preset || {};
   openSheet({
     title: product ? 'تعديل المنتج' : 'منتج جديد',
     body: `<form data-form="product" data-id="${p.id || ''}">
@@ -1968,6 +2292,7 @@ function sheetProduct(product = null) {
         ${selectField('category', 'التصنيف', opts(PRODUCT_CATEGORIES, p.category || PRODUCT_CATEGORIES[1]))}
         ${textField('sku', p.sku, 'الرمز / SKU (اختياري)')}
       </div>
+      ${textField('barcode', p.barcode, 'الباركود (اختياري)', { placeholder: 'امسحه من زر «مسح باركود» في شاشة المحل أو اكتبه' })}
       <div class="row-2">
         ${moneyField('costPrice', p.costPrice, 'سعر التكلفة', { required: false })}
         ${moneyField('salePrice', p.salePrice, 'سعر البيع', { required: false })}
@@ -1981,6 +2306,88 @@ function sheetProduct(product = null) {
       ${formButtons(product ? 'حفظ' : 'إضافة المنتج')}
     </form>`
   });
+}
+
+let scannerStream = null;
+let scannerTimer = 0;
+
+function stopBarcodeCamera() {
+  if (scannerTimer) { clearInterval(scannerTimer); scannerTimer = 0; }
+  if (scannerStream) {
+    try { scannerStream.getTracks().forEach(t => t.stop()); } catch (e) { /* تجاهل */ }
+    scannerStream = null;
+  }
+  const video = document.getElementById('scan-video');
+  if (video) {
+    try { video.pause(); video.srcObject = null; } catch (e) { /* تجاهل */ }
+  }
+}
+
+function findProductByCode(code) {
+  const c = String(code || '').trim();
+  if (!c) return null;
+  return state.products.find(p => (p.barcode && String(p.barcode) === c) || (p.sku && String(p.sku) === c)) || null;
+}
+
+function barcodeFound(code) {
+  stopBarcodeCamera();
+  const c = String(code || '').trim();
+  if (!c) {
+    toast('اكتب رمز الباركود أولًا', 'err');
+    return;
+  }
+  const p = findProductByCode(c);
+  if (p) {
+    openSheet({
+      title: 'تم العثور على المنتج',
+      body: `<div class="barcode-result">
+        <div class="row between"><b>${esc(p.name)}</b> ${badge(p.category, 'gray')}</div>
+        <div class="kpi-line"><span class="k">الرمز</span><span class="v">${esc(c)}</span></div>
+        <div class="kpi-line"><span class="k">المتوفر</span><span class="v ${p.stockQty <= p.minStock ? 'neg' : ''}">${p.stockQty} قطعة</span></div>
+        <div class="kpi-line"><span class="k">سعر البيع</span><span class="v">${Money.format(p.salePrice)}</span></div>
+      </div>
+      <div class="inline-actions" style="margin-top:10px">
+        <button type="button" class="btn small" data-action="op-new-product" data-id="${p.id}">${icon('plus')} عملية بيع / تصليح</button>
+        <button type="button" class="btn small ghost" data-action="product-edit" data-id="${p.id}">تعديل المنتج</button>
+        <button type="button" class="btn small ghost" data-action="barcode-scan">مسح رمز آخر</button>
+      </div>`
+    });
+    return;
+  }
+  openSheet({
+    title: 'لم يُعثر على منتج',
+    body: `<p class="small">لا يوجد منتج في المخزون بالرمز <b>${esc(c)}</b>.</p>
+      <div class="inline-actions" style="margin-top:10px">
+        <button type="button" class="btn small" data-action="product-new-barcode" data-value="${attr(c)}">${icon('plus')} إضافة منتج بهذا الباركود</button>
+        <button type="button" class="btn small ghost" data-action="barcode-scan">مسح رمز آخر</button>
+      </div>`
+  });
+}
+
+function sheetBarcodeScanner() {
+  stopBarcodeCamera();
+  const dialog = openSheet({
+    title: 'مسح باركود',
+    body: `<div id="scan-box">
+      <div class="field">
+        <label>رمز المنتج (باركود أو SKU)</label>
+        <div class="row" style="gap:6px">
+          <input class="input" id="scan-manual" name="scan-manual" inputmode="text" autocomplete="off" placeholder="مثال: 6131234567890">
+          <button type="button" class="btn small" data-action="barcode-lookup">بحث</button>
+        </div>
+      </div>
+      <div class="scan-video-wrap" id="scan-video-wrap" hidden>
+        <video id="scan-video" playsinline muted></video>
+      </div>
+      <div class="form-note" id="scan-status" role="status"></div>
+      <div class="inline-actions" style="margin-top:8px">
+        <button type="button" class="btn small" data-action="barcode-camera">${icon('search')} تشغيل الكاميرا</button>
+        <button type="button" class="btn small ghost" data-action="barcode-stop">إيقاف الكاميرا</button>
+      </div>
+      <div class="form-note">قراءة الباركود بالكاميرا تحتاج متصفحًا يدعم BarcodeDetector (كروم/أندرويد غالبًا) وفتح التطبيق عبر HTTPS أو localhost. يمكنك دائمًا كتابة الرمز يدويًا.</div>
+    </div>`
+  });
+  if (dialog) dialog.addEventListener('close', stopBarcodeCamera);
 }
 
 function sheetOperation(op = null, presetProductId = null) {
@@ -2140,6 +2547,9 @@ function sheetReschedule(e) {
 function sheetSchedule(item = null, presetDay = 0) {
   const s = item || {};
   const dayIndex = s.dayIndex ?? presetDay;
+  const goalOptions = '<option value="">بدون هدف</option>' + [...state.goals]
+    .sort((a, b) => (a.year - b.year) || (a.quarter - b.quarter) || ((a.month || 0) - (b.month || 0)) || (a.priority - b.priority))
+    .map(g => `<option value="${g.id}" ${Number(s.goalId) === g.id ? 'selected' : ''}>${esc(g.title)} — ${esc(g.field)}${g.month ? ' • ' + esc(MONTHS[g.month - 1]) : ' • سنوي'}</option>`).join('');
   openSheet({
     title: item ? 'تعديل بند الجدول' : 'بند جديد في الجدول',
     body: `<form data-form="schedule" data-id="${s.id || ''}">
@@ -2153,9 +2563,17 @@ function sheetSchedule(item = null, presetDay = 0) {
         ${timeField('startMin', s.startMin ?? 480, 'من')}
         ${timeField('endMin', s.endMin ?? 600, 'إلى')}
       </div>
+      ${selectField('goalId', 'ربط البند بهدف (اختياري)', goalOptions)}
+      <label class="check"><input type="checkbox" name="autoTask" ${s.autoTask ? 'checked' : ''}> إنشاء مهمة تلقائية في يوم هذا البند</label>
+      <div class="row-2">
+        ${numberField('remindBeforeMin', s.remindBeforeMin ?? 10, 'التذكير قبل بداية البند (دقيقة)', { min: 0, max: 240 })}
+        <div class="field" style="display:flex;align-items:flex-end">
+          <label class="check" style="margin:0 0 8px"><input type="checkbox" name="remindEnabled" ${s.remindEnabled ? 'checked' : ''}> تذكير عند وقت البند</label>
+        </div>
+      </div>
       <label class="check"><input type="checkbox" name="isFixed" ${s.isFixed ? 'checked' : ''}> كتلة ثابتة محمية</label>
       <label class="check"><input type="checkbox" name="isActive" ${s.isActive === false ? '' : 'checked'}> بند نشط</label>
-      <div class="form-note">الكتل الثابتة (الفجر، الأوراد، قبل النوم) محمية من النقل التلقائي — لا تُنقل إلا بقرارك.</div>
+      <div class="form-note">المهمة التلقائية تُنشأ لليوم الحالي عند تفعيل البند وتتحدث معه، وتُزال إن كانت غير مكتملة عند حذف البند أو إيقافه. لا نقل تلقائي للكتل الثابتة. المهام التلقائية المرتبطة ببند لا ترسل تذكيرًا مكررًا (يكفي تذكير البند).</div>
       ${formButtons(item ? 'حفظ' : 'إضافة البند')}
     </form>`
   });
@@ -2183,7 +2601,11 @@ Object.assign(FORMS, {
       startMin: parseHM(fd.get('startMin')),
       endMin: parseHM(fd.get('endMin')),
       isFixed: fd.get('isFixed') === 'on',
-      isActive: fd.get('isActive') === 'on'
+      isActive: fd.get('isActive') === 'on',
+      goalId: fd.get('goalId') || null,
+      autoTask: fd.get('autoTask') === 'on',
+      remindEnabled: fd.get('remindEnabled') === 'on',
+      remindBeforeMin: Number(fd.get('remindBeforeMin')) || 0
     }), 'تم حفظ بند الجدول');
   },
 
@@ -2286,6 +2708,7 @@ Object.assign(FORMS, {
       name: fd.get('name'),
       category: fd.get('category'),
       sku: fd.get('sku'),
+      barcode: fd.get('barcode'),
       costPrice: String(fd.get('costPrice') || ''),
       salePrice: String(fd.get('salePrice') || ''),
       stockQty: fd.get('stockQty'),
@@ -2404,6 +2827,72 @@ Object.assign(ACTIONS, {
   'product-archive': id => {
     const p = state.products.find(x => x.id === id);
     if (p) report(store.setProductActive(id, !p.isActive), p.isActive ? 'تمت أرشفة المنتج' : 'تمت إعادة تفعيل المنتج');
+  },
+  'barcode-scan': () => sheetBarcodeScanner(),
+  'barcode-lookup': () => {
+    const el = document.getElementById('scan-manual');
+    barcodeFound(el ? el.value : '');
+  },
+  'product-new-barcode': (id, value) => sheetProduct(null, { barcode: String(value || '') }),
+  'barcode-stop': () => {
+    stopBarcodeCamera();
+    const st = document.getElementById('scan-status');
+    if (st) { st.textContent = 'أُوقفت الكاميرا.'; st.className = 'form-note'; }
+  },
+  'barcode-camera': async () => {
+    const video = document.getElementById('scan-video');
+    const wrap = document.getElementById('scan-video-wrap');
+    const status = document.getElementById('scan-status');
+    const setStatus = (msg, kind = '') => {
+      if (status) { status.textContent = msg; status.className = `form-note ${kind}`; }
+    };
+    stopBarcodeCamera();
+    if (typeof window === 'undefined' || !('BarcodeDetector' in window)) {
+      setStatus('قراءة الباركود بالكاميرا غير مدعومة في هذا المتصفح — اكتب الرمز يدويًا في الحقل أعلاه.', 'warn');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('الكاميرا غير متاحة — يلزم فتح التطبيق عبر HTTPS أو localhost.', 'warn');
+      return;
+    }
+    if (!video || !wrap) return;
+    try {
+      const Detector = window.BarcodeDetector;
+      let formats;
+      try {
+        const supported = await Detector.getSupportedFormats();
+        formats = supported.filter(f => ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code', 'itf'].includes(f));
+        if (!formats.length) formats = undefined;
+      } catch (e) {
+        formats = undefined;
+      }
+      const detector = formats ? new Detector({ formats }) : new Detector();
+      scannerStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      video.srcObject = scannerStream;
+      wrap.hidden = false;
+      await video.play().catch(() => {});
+      setStatus('وجّه الكاميرا نحو الباركود...');
+      let busy = false;
+      scannerTimer = setInterval(async () => {
+        if (busy || !video.videoWidth) return;
+        busy = true;
+        try {
+          const codes = await detector.detect(video);
+          const raw = codes && codes[0] && codes[0].rawValue != null ? String(codes[0].rawValue) : '';
+          if (raw) {
+            stopBarcodeCamera();
+            const manual = document.getElementById('scan-manual');
+            if (manual) manual.value = raw;
+            barcodeFound(raw);
+          }
+        } catch (e) { /* إطار غير صالح: نتابع */ } finally {
+          busy = false;
+        }
+      }, 350);
+    } catch (e) {
+      stopBarcodeCamera();
+      setStatus('تعذر تشغيل الكاميرا: ' + (e && e.name === 'NotAllowedError' ? 'رُفض إذن الكاميرا' : (e && e.message) || 'خطأ غير معروف'), 'warn');
+    }
   },
 
   'habit-new': () => sheetHabit(null),
@@ -2806,7 +3295,7 @@ Object.assign(ACTIONS, {
     view.reportAnchor = null;
     render();
   },
-  'report-print': () => window.print(),
+  'report-print': () => printCurrentView(),
   'month-note-edit': (id, value) => {
     const [y, m] = String(value).split('-').map(Number);
     if (y && m) sheetMonthNote(y, m);
@@ -2828,6 +3317,77 @@ Object.assign(ACTIONS, {
     downloadFile(`mazkirati2027-transactions-${isoDate(TODAY)}.csv`, store.exportTransactionsCsv(), 'text/csv;charset=utf-8');
     toast('تم تصدير المعاملات', 'ok');
   },
+  'backup-enc-export': () => sheetExportEncrypted(),
+  'settings-auto-backup': () => report(store.setNotifyOptions({ autoBackupEnabled: !(state.settings.autoBackupEnabled !== false) }), 'تم تحديث النسخ التلقائي'),
+  'settings-notify-opt': (id, value) => {
+    const key = String(value || '');
+    if (!['notifyTaskItems', 'notifyScheduleItems', 'notifyLowStock'].includes(key)) return;
+    report(store.setNotifyOptions({ [key]: state.settings[key] === false }), 'تم تحديث خيار التذكير');
+  },
+  'auto-backup-restore': async (id, value) => {
+    const day = String(value || '');
+    const text = readAutoBackup(localStorage, day);
+    if (!text) { toast('النسخة التلقائية غير متاحة', 'err'); return; }
+    const okRestore = await confirmSheet({
+      title: 'استعادة نسخة تلقائية',
+      message: `سيتم استبدال البيانات الحالية بنسخة يوم ${day}.`,
+      confirmText: 'استعادة',
+      danger: true
+    });
+    if (okRestore) report(store.importJson(text), 'استُعيدت النسخة التلقائية');
+  },
+  'print-view': () => printCurrentView(),
+
+  'pin-set': () => sheetPinForm('set'),
+  'pin-change': () => sheetPinForm('change'),
+  'pin-disable': () => sheetPinForm('disable'),
+  'lock-now': () => {
+    closeSheet();
+    clearSessionUnlocked();
+    showLockScreen();
+  },
+
+  'sync-config': () => sheetSyncConfig(),
+  'sync-push': async () => {
+    const cfg = readSyncCfg();
+    const v = validSyncConfig(cfg);
+    if (!v.ok) { toast(v.error, 'err'); return; }
+    try {
+      toast('جارٍ الرفع المشفّر...');
+      const res = await pushToCloud(store.exportJson(), cfg);
+      markSynced();
+      render();
+      toast(`تم رفع النسخة المشفّرة (${res.updatedAt})`, 'ok');
+    } catch (e) {
+      toast(e.message || 'فشل الرفع', 'err');
+    }
+  },
+  'sync-pull': async () => {
+    const cfg = readSyncCfg();
+    const v = validSyncConfig(cfg);
+    if (!v.ok) { toast(v.error, 'err'); return; }
+    const okPull = await confirmSheet({
+      title: 'الجلب من السحابة',
+      message: 'سيتم استبدال البيانات المحلية بالنسخة السحابية بعد فك تشفيرها. هل أنت متأكد؟',
+      confirmText: 'جلب واستبدال',
+      danger: true
+    });
+    if (!okPull) return;
+    try {
+      toast('جارٍ الجلب وفك التشفير...');
+      const res = await pullFromCloud(cfg);
+      if (!res) { toast('لا توجد نسخة سحابية لهذا الرمز بعد', 'err'); return; }
+      const r = store.importJson(res.text);
+      if (r.ok) {
+        markSynced();
+        toast('تم جلب النسخة السحابية واستيرادها', 'ok');
+      } else {
+        toast(r.error || 'النسخة السحابية غير صالحة', 'err');
+      }
+    } catch (e) {
+      toast(e.message || 'فشل الجلب', 'err');
+    }
+  },
   'backup-import': () => document.getElementById('import-file')?.click(),
   'backup-reset': async () => {
     const okReset = await confirmSheet({
@@ -2837,6 +3397,79 @@ Object.assign(ACTIONS, {
       danger: true
     });
     if (okReset) report(store.resetToSeed(), 'أُعيدت الخطة الأصلية');
+  }
+});
+
+Object.assign(FORMS, {
+  'pin-set': async (form, fd) => {
+    try {
+      if (pinEnabled()) {
+        const okCur = await verifyPinRecord(readPinRecord(), String(fd.get('currentPin') || '').trim());
+        if (!okCur) { toast('رمز PIN الحالي غير صحيح', 'err'); return; }
+      }
+      const pin = String(fd.get('newPin') || '').trim();
+      const confirmPin = String(fd.get('confirmPin') || '').trim();
+      if (!validPinFormat(pin)) { toast('رمز PIN يجب أن يكون من 4 إلى 8 أرقام', 'err'); return; }
+      if (pin !== confirmPin) { toast('الرمزان غير متطابقين', 'err'); return; }
+      writePinRecord(await createPinRecord(pin));
+      markSessionUnlocked();
+      closeSheet();
+      render();
+      toast('تم حفظ رمز PIN', 'ok');
+    } catch (e) {
+      toast(e.message || 'تعذر حفظ الرمز', 'err');
+    }
+  },
+  'pin-disable': async (form, fd) => {
+    try {
+      const okCur = await verifyPinRecord(readPinRecord(), String(fd.get('currentPin') || '').trim());
+      if (!okCur) { toast('رمز PIN الحالي غير صحيح', 'err'); return; }
+      writePinRecord(null);
+      clearSessionUnlocked();
+      closeSheet();
+      render();
+      toast('أُلغي قفل PIN', 'ok');
+    } catch (e) {
+      toast(e.message || 'تعذر إلغاء القفل', 'err');
+    }
+  },
+  'backup-enc': async (form, fd) => {
+    const pass = String(fd.get('pass') || '');
+    const pass2 = String(fd.get('pass2') || '');
+    if (pass.length < 6) { toast('عبارة المرور يجب أن تكون 6 أحرف على الأقل', 'err'); return; }
+    if (pass !== pass2) { toast('عبارتا المرور غير متطابقتين', 'err'); return; }
+    try {
+      const text = await encryptBackup(store.exportJson(), pass);
+      downloadFile(`mazkirati2027-backup-${isoDate(TODAY)}.mzk.json`, text, 'application/json');
+      closeSheet();
+      toast('تم تصدير النسخة المشفّرة', 'ok');
+    } catch (e) {
+      toast(e.message || 'تعذر تشفير النسخة', 'err');
+    }
+  },
+  'backup-dec': async (form, fd) => {
+    const env = pendingEncryptedBackup;
+    if (!env) { toast('لم يُحدَّد ملف مشفّر', 'err'); return; }
+    try {
+      const text = await decryptBackup(env, String(fd.get('pass') || ''));
+      const res = store.importJson(text);
+      if (res.ok === false) { toast(res.error || 'النسخة غير صالحة', 'err'); return; }
+      pendingEncryptedBackup = null;
+      closeSheet();
+      render();
+      toast('تم استيراد النسخة المشفّرة', 'ok');
+    } catch (e) {
+      toast(e.message || 'تعذر فك التشفير', 'err');
+    }
+  },
+  'sync-config': (form, fd) => {
+    const raw = { url: fd.get('url'), id: fd.get('id'), pass: fd.get('pass'), autoPush: fd.get('autoPush') === 'on' };
+    const v = validSyncConfig(raw);
+    if (!v.ok) { toast(v.error, 'err'); return; }
+    saveSyncCfg({ ...normalizeSyncConfig(raw), autoPush: raw.autoPush });
+    closeSheet();
+    render();
+    toast('تم حفظ إعدادات المزامنة', 'ok');
   }
 });
 
@@ -2854,7 +3487,14 @@ Object.assign(CHANGES, {
     if (!file) return;
     try {
       const text = await file.text();
-      report(store.importJson(text), 'تم استيراد النسخة الاحتياطية');
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+      if (isEncryptedEnvelope(parsed)) {
+        pendingEncryptedBackup = parsed;
+        sheetDecryptBackup();
+      } else {
+        report(store.importJson(text), 'تم استيراد النسخة الاحتياطية');
+      }
     } catch (err) {
       toast('تعذر قراءة الملف', 'err');
     } finally {

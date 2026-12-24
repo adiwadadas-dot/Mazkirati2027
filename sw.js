@@ -1,6 +1,6 @@
 // sw.js — عامل الخدمة: يخزّن واجهة التطبيق ويعمل دون اتصال بعد أول فتح.
 // ملاحظة: ملف APK الكبير لا يُخزّن مسبقًا.
-const VERSION = '1.1.0';
+const VERSION = '1.2.1';
 const CACHE = `mazkirati-${VERSION}`;
 
 const PRECACHE = [
@@ -14,6 +14,11 @@ const PRECACHE = [
   './js/store.js',
   './js/ui.js',
   './js/notify.js',
+  './js/crypto.js',
+  './js/lock.js',
+  './js/sync.js',
+  './js/print.js',
+  './js/backup.js',
   './fonts/tajawal-regular.ttf',
   './fonts/tajawal-medium.ttf',
   './fonts/tajawal-bold.ttf',
@@ -73,24 +78,40 @@ async function showDailyReminder() {
     const data = await res.json();
     const now = new Date();
     const todayE = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
+    const absMin = todayE * 1440 + now.getHours() * 60 + now.getMinutes();
+    let last = {};
     const marker = await cache.match('./last-shown.json');
     if (marker) {
-      const last = await marker.json();
-      if (last.day === todayE) return;
+      try { last = (await marker.json()) || {}; } catch (e) { last = {}; }
     }
-    const items = (data.items || []).filter(i => i.date === todayE);
-    if (!items.length) return;
-    const body = items.slice(0, 4).map(i => `${i.kind}: ${i.title}`).join(' • ');
-    await self.registration.showNotification(`تذكير مذكرتي 2027 (${items.length})`, {
-      body,
-      tag: 'mazkirati-daily',
-      lang: 'ar',
-      dir: 'rtl',
-      icon: './icons/icon-192.png',
-      badge: './icons/favicon-32.png',
-      data: { url: './#/home' }
-    });
-    await cache.put('./last-shown.json', new Response(JSON.stringify({ day: todayE })));
+    if (!last.timed || typeof last.timed !== 'object') last.timed = {};
+    let dirty = false;
+
+    // 1) التذكير اليومي المجمّع
+    if (last.day !== todayE) {
+      const items = (data.items || []).filter(i => i.date === todayE);
+      if (items.length) {
+        const body = items.slice(0, 4).map(i => `${i.kind}: ${i.title}`).join(' • ');
+        await self.registration.showNotification(`تذكير مذكرتي 2027 (${items.length})`, {
+          body, tag: 'mazkirati-daily', lang: 'ar', dir: 'rtl',
+          icon: './icons/icon-192.png', badge: './icons/favicon-32.png', data: { url: './#/home' }
+        });
+        last.day = todayE;
+        dirty = true;
+      }
+    }
+
+    // 2) التذكيرات الموقوتة التي حان وقتها منذ آخر مزامنة (خلال آخر 6 ساعات)
+    const dueTimed = (data.timed || []).filter(x => x && typeof x.at === 'number' && x.at <= absMin && x.at >= absMin - 360 && !last.timed[x.key]);
+    for (const x of dueTimed.slice(0, 5)) {
+      await self.registration.showNotification(x.title || 'تذكير مذكرتي 2027', {
+        body: x.body || '', tag: String(x.key || 'timed').replace(/[^a-z0-9-]/gi, '-'), lang: 'ar', dir: 'rtl',
+        icon: './icons/icon-192.png', badge: './icons/favicon-32.png', data: { url: x.url || './#/home' }
+      });
+      last.timed[x.key] = absMin;
+      dirty = true;
+    }
+    if (dirty) await cache.put('./last-shown.json', new Response(JSON.stringify(last)));
   } catch (e) {
     // لا شيء: التذكير الخلفي ميزة إضافية حسب دعم المتصفح
   }
